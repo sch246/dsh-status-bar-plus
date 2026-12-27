@@ -1,0 +1,5 @@
+# @local/dsh-status-bar bundle 层：接管底栏统计行、ACP 双进度条配额栏与管理界面。
+- insert:
+    - id: dsh-status-bar
+      name: '@local/dsh-status-bar'
+      config: {}
