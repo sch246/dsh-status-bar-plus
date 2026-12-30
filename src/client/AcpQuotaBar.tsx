@@ -8,6 +8,7 @@ import { Fragment, memo, useEffect, useRef, useState } from 'react'
 import type { TranslateNS } from '@deepseek-ai/dsh-client-ui-slots'
 import {
   applyTemplate,
+  computeWeeklyDayGrid,
   fmtCompactTokens,
   fmtResetClock,
   fmtShortDuration,
@@ -154,13 +155,32 @@ function buildQuotaBarContent(
   fam: AcpFamilyQuotaSnapshot,
   cfg: AcpBarConfig,
   t: T,
-): { left: React.ReactNode; right: React.ReactNode; fillPct: number; pacePct: number; tone: 'ok' | 'warn' | 'low' } | null {
+  now: number,
+  timezone: string,
+): {
+  left: React.ReactNode
+  right: React.ReactNode
+  fillPct: number
+  pacePct: number
+  dayTicks: number[]
+  todayPct: number | null
+  tone: 'ok' | 'warn' | 'low'
+} | null {
   const weekly = fam.weekly
   if (!weekly) return null
   const dirUsed = cfg.direction === 'used'
   const fillPct = clampPct(dirUsed ? weekly.usedFraction : weekly.remainingFraction)
   const pacePct = clampPct(dirUsed ? weekly.elapsedFraction : 1 - weekly.elapsedFraction)
-  const tone = quotaPaceTone(weekly)
+  const dayGrid = computeWeeklyDayGrid(weekly, now, timezone)
+  const dayTicks = dayGrid
+    ? dayGrid.dayTicks
+        .filter(f => Math.abs(f - dayGrid.todayEndFraction) >= 0.005)
+        .map(f => clampPct(dirUsed ? f : 1 - f))
+    : []
+  const todayPct = dayGrid
+    ? clampPct(dirUsed ? dayGrid.todayEndFraction : 1 - dayGrid.todayEndFraction)
+    : null
+  const tone = quotaPaceTone(weekly, now, timezone)
   const cycleInput = fam.cycleLocal?.totalInput ?? 0
   const usdUsedStr = fmtUsd(weekly.usedUsd)
   const usdCapStr = fmtUsd(weekly.poolUsd)
@@ -189,7 +209,7 @@ function buildQuotaBarContent(
       remain: remainStr,
       resetAt: resetAtStr,
     }).trim()
-    return { left: rendered, right: null, fillPct, pacePct, tone }
+    return { left: rendered, right: null, fillPct, pacePct, dayTicks, todayPct, tone }
   }
 
   const left = (
@@ -231,6 +251,8 @@ function buildQuotaBarContent(
     right,
     fillPct,
     pacePct,
+    dayTicks,
+    todayPct,
     tone,
   }
 }
@@ -426,7 +448,7 @@ export const AcpQuotaBar = memo(function AcpQuotaBar({
     }
 
     if (id === 'quotaBar') {
-      const bar = buildQuotaBarContent(fam, config, t)
+      const bar = buildQuotaBarContent(fam, config, t, now, quota.timezone)
       if (!bar) return null
       const isSplit = config.style === 'split'
       const textNode = (
@@ -443,7 +465,19 @@ export const AcpQuotaBar = memo(function AcpQuotaBar({
           {config.style === 'hairline' && <span className="dsb-gbar-rail" aria-hidden />}
           <span className="dsb-gbar-fill" style={{ width: `${bar.fillPct.toFixed(2)}%` }} aria-hidden />
           {config.style === 'soft-pace' && (
-            <span className="dsb-pace-marker" style={{ left: `${bar.pacePct.toFixed(2)}%` }} aria-hidden />
+            <>
+              {bar.dayTicks.map((pct, idx) => (
+                <span key={idx} className="dsb-day-tick" style={{ left: `${pct.toFixed(2)}%` }} aria-hidden />
+              ))}
+              <span className="dsb-pace-marker" style={{ left: `${bar.pacePct.toFixed(2)}%` }} aria-hidden />
+              {bar.todayPct !== null && (
+                <span
+                  className={bar.todayPct >= 99.5 ? 'dsb-today-marker at-end' : 'dsb-today-marker'}
+                  style={{ left: `${bar.todayPct.toFixed(2)}%` }}
+                  aria-hidden
+                />
+              )}
+            </>
           )}
           <span className={isSplit ? 'dsb-gbar-text dsb-gbar-base' : 'dsb-gbar-text'}>
             {textNode}

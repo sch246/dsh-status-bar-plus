@@ -194,8 +194,126 @@ export function fmtResetClock(resetTime: string | null, timeZone = 'Asia/Shangha
   return `${get('month')}/${get('day')} ${get('hour')}:${get('minute')}`
 }
 
-export function quotaPaceTone(weekly: AcpWeeklySnapshot): 'ok' | 'warn' | 'low' {
+export interface WeeklyDayGrid {
+  /** All local 00:00 boundaries strictly inside (cycleStart, resetTime), as [0..1] fractions. */
+  dayTicks: number[]
+  /** Fraction [0..1] of the weekly cycle at tonight's local 00:00 (capped at 1 on the final partial day). */
+  todayEndFraction: number
+  /** Current usedFraction minus todayEndFraction (> 0 means ahead of tonight's daily budget). */
+  deltaFraction: number
+  /** deltaFraction expressed in days (1 day = 1/7 of the weekly pool). */
+  deltaDays: number
+}
+
+const SEVEN_DAYS_MS = 7 * 86_400_000
+const ONE_DAY_MS = 86_400_000
+
+const TZ_PARTS_CACHE = new Map<string, Intl.DateTimeFormat>()
+
+function getTzPartsFormatter(timeZone: string): Intl.DateTimeFormat {
+  let fmt = TZ_PARTS_CACHE.get(timeZone)
+  if (!fmt) {
+    fmt = new Intl.DateTimeFormat('en-US', {
+      timeZone,
+      hourCycle: 'h23',
+      year: 'numeric',
+      month: '2-digit',
+      day: '2-digit',
+      hour: '2-digit',
+      minute: '2-digit',
+      second: '2-digit',
+    })
+    TZ_PARTS_CACHE.set(timeZone, fmt)
+  }
+  return fmt
+}
+
+function msSinceLocalMidnight(epochMs: number, timeZone: string): number {
+  const parts = getTzPartsFormatter(timeZone).formatToParts(new Date(epochMs))
+  let h = 0
+  let m = 0
+  let s = 0
+  for (const p of parts) {
+    if (p.type === 'hour') h = Number(p.value) % 24
+    else if (p.type === 'minute') m = Number(p.value)
+    else if (p.type === 'second') s = Number(p.value)
+  }
+  const subSec = ((epochMs % 1000) + 1000) % 1000
+  return ((h * 60 + m) * 60 + s) * 1000 + subSec
+}
+
+/** Return the exact epoch ms of the first local 00:00:00 strictly after `epochMs`. */
+function nextLocalMidnightAfter(epochMs: number, timeZone: string): number {
+  const since = msSinceLocalMidnight(epochMs, timeZone)
+  // Step to approximate next midnight (+24h from today's 00:00), then snap once for DST safety.
+  let candidate = epochMs - since + ONE_DAY_MS
+  const err = msSinceLocalMidnight(candidate, timeZone)
+  if (err !== 0) {
+    candidate += err >= 12 * 3_600_000 ? ONE_DAY_MS - err : -err
+  }
+  if (candidate <= epochMs) {
+    candidate += ONE_DAY_MS
+    const err2 = msSinceLocalMidnight(candidate, timeZone)
+    if (err2 !== 0) {
+      candidate += err2 >= 12 * 3_600_000 ? ONE_DAY_MS - err2 : -err2
+    }
+  }
+  return candidate
+}
+
+/**
+ * Compute local-midnight 1/7 day grid lines for a weekly quota cycle whose reset
+ * time may fall at any clock hour, plus today's 00:00 end-of-day target line.
+ */
+export function computeWeeklyDayGrid(
+  weekly: AcpWeeklySnapshot,
+  nowMs: number,
+  timeZone = 'Asia/Shanghai',
+): WeeklyDayGrid | null {
+  if (!weekly.resetTime) return null
+  const resetMs = Date.parse(weekly.resetTime)
+  if (!Number.isFinite(resetMs)) return null
+  const cycleStartMs = resetMs - SEVEN_DAYS_MS
+
+  const dayTicks: number[] = []
+  let cursor = nextLocalMidnightAfter(cycleStartMs, timeZone)
+  let guard = 0
+  while (cursor < resetMs && guard < 10) {
+    const frac = (cursor - cycleStartMs) / SEVEN_DAYS_MS
+    if (frac > 0.001 && frac < 0.999) {
+      dayTicks.push(frac)
+    }
+    cursor = nextLocalMidnightAfter(cursor, timeZone)
+    guard += 1
+  }
+
+  const refNow = Math.max(cycleStartMs, Math.min(resetMs, nowMs))
+  const nextMidnight = nextLocalMidnightAfter(refNow, timeZone)
+  const todayEndMs = Math.min(resetMs, nextMidnight)
+  const todayEndFraction = Math.max(0, Math.min(1, (todayEndMs - cycleStartMs) / SEVEN_DAYS_MS))
+  const deltaFraction = weekly.usedFraction - todayEndFraction
+  const deltaDays = deltaFraction * 7
+
+  return {
+    dayTicks,
+    todayEndFraction,
+    deltaFraction,
+    deltaDays,
+  }
+}
+
+export function quotaPaceTone(
+  weekly: AcpWeeklySnapshot,
+  nowMs: number = Date.now(),
+  timeZone = 'Asia/Shanghai',
+): 'ok' | 'warn' | 'low' {
   if (weekly.remainingFraction <= 0.1) return 'low'
+  const grid = computeWeeklyDayGrid(weekly, nowMs, timeZone)
+  if (grid) {
+    // Only warn when consumption exceeds tonight's natural-day budget by >= 0.5 day (~7.1%).
+    if (grid.deltaDays >= 0.5) return 'warn'
+    return 'ok'
+  }
   const ahead = weekly.usedFraction - weekly.elapsedFraction
   if (ahead > 0.08 || (weekly.paceRatio !== null && weekly.paceRatio > 1.15 && weekly.usedFraction >= 0.15)) {
     return 'warn'

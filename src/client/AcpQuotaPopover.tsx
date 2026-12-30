@@ -8,6 +8,7 @@ import { useEffect, useRef } from 'react'
 import { createPortal } from 'react-dom'
 import type { TranslateNS } from '@deepseek-ai/dsh-client-ui-slots'
 import {
+  computeWeeklyDayGrid,
   fmtCompactTokens,
   fmtResetClock,
   fmtShortDuration,
@@ -53,9 +54,11 @@ function FamilySection({
 }) {
   const weekly = fam.weekly
   const fiveHour = fam.fiveHour
-  const tone = weekly ? quotaPaceTone(weekly) : 'ok'
+  const dayGrid = weekly ? computeWeeklyDayGrid(weekly, now, timezone) : null
+  const tone = weekly ? quotaPaceTone(weekly, now, timezone) : 'ok'
   const weeklyUsedPct = weekly ? clampPct(weekly.usedFraction) : 0
   const weeklyElapsedPct = weekly ? clampPct(weekly.elapsedFraction) : 0
+  const todayEndPct = dayGrid ? clampPct(dayGrid.todayEndFraction) : null
   const weeklyResetMs = weekly?.resetTime ? Date.parse(weekly.resetTime) : Number.NaN
   const weeklyRemMs = Number.isFinite(weeklyResetMs) ? Math.max(0, weeklyResetMs - now) : (weekly?.remainingMs ?? 0)
   const fiveRemPct = fiveHour ? Math.round(clampPct(fiveHour.remainingFraction)) : 0
@@ -63,11 +66,22 @@ function FamilySection({
   const fiveRemMs = Number.isFinite(fiveResetMs) ? Math.max(0, fiveResetMs - now) : (fiveHour?.remainingMs ?? 0)
 
   const paceRatio = weekly?.paceRatio
-  const paceText = paceRatio !== null && paceRatio !== undefined && Number.isFinite(paceRatio)
-    ? (paceRatio > 1.05
+  let paceText: string | null = null
+  let paceTone: 'ok' | 'mild' | 'warn' | 'low' = tone
+  if (dayGrid) {
+    if (dayGrid.deltaDays > 0.05) {
+      paceText = t('acp.dailyAhead', { days: dayGrid.deltaDays.toFixed(1) })
+      if (tone === 'ok') paceTone = 'mild'
+    } else if (dayGrid.deltaDays < -0.05) {
+      paceText = t('acp.dailyLeft', { days: Math.abs(dayGrid.deltaDays).toFixed(1) })
+    } else {
+      paceText = t('acp.dailyOnTrack')
+    }
+  } else if (paceRatio !== null && paceRatio !== undefined && Number.isFinite(paceRatio)) {
+    paceText = paceRatio > 1.05
       ? t('acp.paceAhead', { ratio: paceRatio.toFixed(2) })
-      : t('acp.paceOk', { ratio: paceRatio.toFixed(2) }))
-    : null
+      : t('acp.paceOk', { ratio: paceRatio.toFixed(2) })
+  }
 
   return (
     <section className={isActive ? 'dsb-pop-card active' : 'dsb-pop-card'}>
@@ -77,7 +91,7 @@ function FamilySection({
           {isActive && <span className="dsb-pop-tag">{t('acp.active')}</span>}
         </span>
         {paceText && (
-          <span className={`dsb-pop-pace tone-${tone}`}>{paceText}</span>
+          <span className={`dsb-pop-pace tone-${paceTone}`}>{paceText}</span>
         )}
       </div>
 
@@ -93,7 +107,23 @@ function FamilySection({
           </div>
           <div className={`dsb-pop-track tone-${tone}`}>
             <span className="dsb-pop-fill" style={{ width: `${weeklyUsedPct.toFixed(2)}%` }} />
+            {dayGrid && dayGrid.dayTicks.map((frac, idx) => {
+              if (Math.abs(frac - dayGrid.todayEndFraction) < 0.005) return null
+              return (
+                <span
+                  key={idx}
+                  className="dsb-pop-day-tick"
+                  style={{ left: `${clampPct(frac).toFixed(2)}%` }}
+                />
+              )
+            })}
             <span className="dsb-pop-marker" style={{ left: `${weeklyElapsedPct.toFixed(2)}%` }} />
+            {todayEndPct !== null && (
+              <span
+                className={todayEndPct >= 99.5 ? 'dsb-pop-today-marker at-end' : 'dsb-pop-today-marker'}
+                style={{ left: `${todayEndPct.toFixed(2)}%` }}
+              />
+            )}
           </div>
           <div className="dsb-pop-subline">
             <span>{t('acp.elapsed')} {fmtShortDuration(weekly.elapsedMs)} · {t('acp.remaining')} {fmtShortDuration(weeklyRemMs)}</span>
