@@ -9,7 +9,7 @@
  *   4. HTTP routes under `/status-bar/api/*`:
  *        - `/status-bar/api/usage?period=day|week|month&offset=0`
  *        - `/status-bar/api/holidays?year=...&refresh=0|1`
- *        - `/status-bar/api/acp-quota?refresh=0|1&habitDays=7&geminiPool=2333&thirdPartyPool=47`
+ *        - `/status-bar/api/acp-quota?refresh=0|1&habitDays=7&geminiPool=2333&thirdPartyPool=47&quotaRefreshMin=10`
  *        - `/status-bar/api/agy-quota` (alias to `acp-quota`)
  *        - `/status-bar/api/acp-session?sessionId=<dshSessionId>`
  */
@@ -48,13 +48,27 @@ function parsePositiveParam(value: string | null): number | undefined {
   return Number.isFinite(num) && num > 0 ? num : undefined
 }
 
+function parseNonNegativeParam(value: string | null): number | undefined {
+  if (value === null || value.trim() === '') return undefined
+  const num = Number(value)
+  return Number.isFinite(num) && num >= 0 ? num : undefined
+}
+
 function parseQuotaParams(url: URL): AcpQuotaQueryParams {
   const geminiPool = parsePositiveParam(url.searchParams.get('geminiPool'))
   const thirdPartyPool = parsePositiveParam(url.searchParams.get('thirdPartyPool'))
   const habitDays = parsePositiveParam(url.searchParams.get('habitDays'))
+  const quotaRefreshMin = parseNonNegativeParam(url.searchParams.get('quotaRefreshMin'))
+  const quotaRefreshSec = parseNonNegativeParam(url.searchParams.get('quotaRefreshSec'))
+  const quotaRefreshMs = quotaRefreshMin !== undefined
+    ? (quotaRefreshMin === 0 ? 0 : Math.round(quotaRefreshMin * 60_000))
+    : quotaRefreshSec !== undefined
+      ? (quotaRefreshSec === 0 ? 0 : Math.round(quotaRefreshSec * 1_000))
+      : undefined
   return {
     forceRefresh: url.searchParams.get('refresh') === '1',
     ...(habitDays !== undefined ? { habitDays } : {}),
+    ...(quotaRefreshMs !== undefined ? { quotaRefreshMs } : {}),
     ...(geminiPool !== undefined || thirdPartyPool !== undefined
       ? {
           poolUsd: {

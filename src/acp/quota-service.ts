@@ -13,7 +13,7 @@
  */
 
 import { execFile } from 'node:child_process'
-import { existsSync } from 'node:fs'
+import { closeSync, existsSync, openSync, readSync, statSync } from 'node:fs'
 import { appendFile, mkdir, readFile, stat } from 'node:fs/promises'
 import { homedir, tmpdir } from 'node:os'
 import { dirname, join } from 'node:path'
@@ -32,8 +32,12 @@ import {
   type TokenTotals,
 } from './transcript-indexer.ts'
 
-const USAGE_FRESH_MS = 45_000
-const USAGE_ERROR_RETRY_MS = 30_000
+const DEFAULT_USAGE_FRESH_MS = 10 * 60_000
+const MIN_USAGE_FRESH_MS = 60_000
+const MAX_USAGE_FRESH_MS = 24 * 60 * 60_000
+const MIN_USAGE_ERROR_RETRY_MS = 2 * 60_000
+const MAX_USAGE_ERROR_RETRY_MS = 5 * 60_000
+const HISTORY_CHECK_MS = 60_000
 const USAGE_TIMEOUT_MS = 60_000
 const MAX_USAGE_OUTPUT_BYTES = 512 * 1024
 const SEVEN_DAYS_SECONDS = 7 * 86_400
@@ -156,6 +160,12 @@ export interface AcpQuotaQueryParams {
   forceRefresh?: boolean
   habitDays?: number
   poolUsd?: Partial<Record<AcpQuotaFamily, number>>
+  /**
+   * Upstream `agy usage --json` freshness TTL in ms.
+   * `0` disables automatic upstream polling (manual refresh only).
+   * Omit to use the service default (10 min or `AGY_QUOTA_REFRESH_MINUTES`).
+   */
+  quotaRefreshMs?: number
 }
 
 /** Provider seam so Codex / other ACP agents can plug in later. */
@@ -477,6 +487,7 @@ export interface AcpQuotaServiceOptions {
   quotaHistoryPath?: string | null
   timeZone?: string
   now?: () => number
+  defaultFreshMs?: number
 }
 
 export class AcpQuotaService implements AcpQuotaProvider {
@@ -487,6 +498,7 @@ export class AcpQuotaService implements AcpQuotaProvider {
   private readonly quotaHistoryPath: string | null
   private readonly timeZone: string
   private readonly now: () => number
+  private readonly defaultFreshMs: number
 
   private quotaBuckets: QuotaBucketRaw[] = []
   private groupLabels: Partial<Record<AcpQuotaFamily, string>> = {}
@@ -508,6 +520,80 @@ export class AcpQuotaService implements AcpQuotaProvider {
       : options.quotaHistoryPath
     this.timeZone = options.timeZone ?? AGY_TIMEZONE
     this.now = options.now ?? (() => Date.now())
+    this.defaultFreshMs = resolveQuotaFreshMs(
+      options.defaultFreshMs ?? defaultUsageFreshMsFromEnv(),
+      DEFAULT_USAGE_FRESH_MS,
+    )
+    this.seedFromQuotaHistory()
+  }
+
+  private seedFromQuotaHistory(): void {
+    if (!this.quotaHistoryPath || this.quotaUpdatedAt !== null) return
+    let fd: number | null = null
+    try {
+      const info = statSync(this.quotaHistoryPath)
+      if (!info.isFile() || info.size <= 0) return
+      const readBytes = Math.min(info.size, 32 * 1024)
+      const buf = Buffer.alloc(readBytes)
+      fd = openSync(this.quotaHistoryPath, 'r')
+      const bytesRead = readSync(fd, buf, 0, readBytes, info.size - readBytes)
+      const text = buf.subarray(0, bytesRead).toString('utf8')
+      const lines = text.split(/\r?\n/).reverse()
+      const nowMs = this.now()
+      for (const rawLine of lines) {
+        const line = rawLine.trim()
+        if (!line.startsWith('{')) continue
+        let parsed: unknown
+        try {
+          parsed = JSON.parse(line)
+        } catch {
+          continue
+        }
+        if (!parsed || typeof parsed !== 'object') continue
+        const obj = parsed as Record<string, unknown>
+        const tsMs = typeof obj.ts === 'string' ? Date.parse(obj.ts) : NaN
+        if (!Number.isFinite(tsMs)) continue
+        const rawSig = obj.sig
+        if (!rawSig || typeof rawSig !== 'object') continue
+        const buckets: QuotaBucketRaw[] = []
+        for (const [id, val] of Object.entries(rawSig as Record<string, unknown>)) {
+          if (!val || typeof val !== 'object') continue
+          const entry = val as Record<string, unknown>
+          const f = typeof entry.f === 'number' && Number.isFinite(entry.f) ? entry.f : null
+          if (f === null) continue
+          const r = typeof entry.r === 'string' && entry.r.length > 0 ? entry.r : null
+          const family = inferBucketFamily(id, '')
+          if (family === null) continue
+          let resetInSeconds: number | null = null
+          if (r !== null) {
+            const resetMs = Date.parse(r)
+            if (Number.isFinite(resetMs)) {
+              resetInSeconds = Math.max(0, Math.round((resetMs - nowMs) / 1000))
+            }
+          }
+          const win = inferBucketWindow(undefined, id, resetInSeconds)
+          buckets.push({
+            id,
+            family,
+            window: win,
+            remainingFraction: Math.min(1, Math.max(0, f)),
+            resetTime: r,
+            resetInSeconds,
+          })
+        }
+        if (buckets.length > 0) {
+          this.quotaBuckets = buckets
+          this.quotaUpdatedAt = tsMs
+          return
+        }
+      }
+    } catch {
+      // non-fatal: cold start without history file
+    } finally {
+      if (fd !== null) {
+        try { closeSync(fd) } catch { /* ignore */ }
+      }
+    }
   }
 
   private async refreshHistoryFromDisk(): Promise<void> {
@@ -595,16 +681,21 @@ export class AcpQuotaService implements AcpQuotaProvider {
       '3p': positiveFinite(params.poolUsd?.['3p'], DEFAULT_WEEKLY_POOL_USD['3p']),
     }
 
-    const quotaStale = this.quotaUpdatedAt === null || nowMs - this.quotaUpdatedAt >= USAGE_FRESH_MS
+    const freshMs = resolveQuotaFreshMs(params.quotaRefreshMs, this.defaultFreshMs)
+    const autoRefresh = freshMs > 0
+    const errorRetryMs = autoRefresh
+      ? Math.max(MIN_USAGE_ERROR_RETRY_MS, Math.min(freshMs, MAX_USAGE_ERROR_RETRY_MS))
+      : Number.POSITIVE_INFINITY
+    const quotaStale = this.quotaUpdatedAt === null || nowMs - this.quotaUpdatedAt >= freshMs
     const quotaCooldownDone = this.quotaLastAttemptAt === null
-      || nowMs - this.quotaLastAttemptAt >= (this.quotaError ? USAGE_ERROR_RETRY_MS : USAGE_FRESH_MS)
-    if (force || (quotaStale && quotaCooldownDone)) {
+      || nowMs - this.quotaLastAttemptAt >= (this.quotaError ? errorRetryMs : freshMs)
+    if (force || (autoRefresh && quotaStale && quotaCooldownDone)) {
       this.startQuotaRefresh()
     }
 
     this.indexer.scheduleRefresh(force, nowMs)
 
-    const historyStale = this.historyLastCheckAt === null || nowMs - this.historyLastCheckAt >= 30_000
+    const historyStale = this.historyLastCheckAt === null || nowMs - this.historyLastCheckAt >= HISTORY_CHECK_MS
     if (this.quotaHistoryPath && (force || historyStale)) {
       this.startHistoryRefresh()
     }
@@ -833,4 +924,21 @@ function clampHabitDays(raw: number | undefined): number {
 function positiveFinite(raw: number | undefined, fallback: number): number {
   if (typeof raw !== 'number' || !Number.isFinite(raw) || raw <= 0) return fallback
   return raw
+}
+
+function resolveQuotaFreshMs(raw: number | undefined, fallback: number): number {
+  if (typeof raw !== 'number' || !Number.isFinite(raw) || raw < 0) return fallback
+  if (raw === 0) return 0
+  return Math.min(MAX_USAGE_FRESH_MS, Math.max(MIN_USAGE_FRESH_MS, Math.round(raw)))
+}
+
+function defaultUsageFreshMsFromEnv(env: NodeJS.ProcessEnv = process.env): number | undefined {
+  const rawMin = env.AGY_QUOTA_REFRESH_MINUTES?.trim()
+  if (rawMin) {
+    const minutes = Number(rawMin)
+    if (Number.isFinite(minutes) && minutes >= 0) {
+      return minutes === 0 ? 0 : Math.round(minutes * 60_000)
+    }
+  }
+  return undefined
 }

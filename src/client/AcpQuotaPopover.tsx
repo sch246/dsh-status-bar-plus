@@ -262,6 +262,12 @@ export function AcpQuotaPopover({
     ? ['3p', 'gemini']
     : ['gemini', '3p']
 
+  const updatedLabel = quota.quotaUpdatedAt !== null
+    ? (now - quota.quotaUpdatedAt < 60_000
+        ? t('acp.updatedJustNow')
+        : t('acp.updatedAgo', { ago: fmtShortDuration(now - quota.quotaUpdatedAt) }))
+    : null
+
   return createPortal(
     <div
       ref={panelRef}
@@ -277,6 +283,9 @@ export function AcpQuotaPopover({
             <span className="dsb-pop-today">
               today {fmtCompactTokens(quota.todayAll.totalInput)} · {quota.todayAll.cacheHitPct.toFixed(1)}%c · {fmtUsd(quota.todayAll.localUsd)}
             </span>
+          )}
+          {updatedLabel && (
+            <span className="dsb-pop-today">{updatedLabel}</span>
           )}
           {onRefresh && (
             <button

@@ -103,6 +103,8 @@ export interface AcpBarConfig {
   geminiWeeklyUsd: number
   thirdPartyWeeklyUsd: number
   habitDays: number
+  /** Upstream cloud quota refresh interval in minutes (`0` = manual refresh only). */
+  quotaRefreshMinutes: number
   customQuotaTemplate: string
   customTimeTemplate: string
 }
@@ -123,6 +125,7 @@ export const DEFAULT_ACP_BAR: AcpBarConfig = {
   geminiWeeklyUsd: 2333,
   thirdPartyWeeklyUsd: 47,
   habitDays: 7,
+  quotaRefreshMinutes: 10,
   customQuotaTemplate: '',
   customTimeTemplate: '',
 }
@@ -304,6 +307,7 @@ function normalizeAcpBar(raw: unknown): AcpBarConfig {
     geminiWeeklyUsd: clampNum(b.geminiWeeklyUsd, DEFAULT_ACP_BAR.geminiWeeklyUsd, 1, 1_000_000),
     thirdPartyWeeklyUsd: clampNum(b.thirdPartyWeeklyUsd, DEFAULT_ACP_BAR.thirdPartyWeeklyUsd, 1, 1_000_000),
     habitDays: Math.round(clampNum(b.habitDays, DEFAULT_ACP_BAR.habitDays, 1, 30)),
+    quotaRefreshMinutes: Math.round(clampNum(b.quotaRefreshMinutes, DEFAULT_ACP_BAR.quotaRefreshMinutes, 0, 1440)),
     customQuotaTemplate: typeof b.customQuotaTemplate === 'string' ? b.customQuotaTemplate : '',
     customTimeTemplate: typeof b.customTimeTemplate === 'string' ? b.customTimeTemplate : '',
   }

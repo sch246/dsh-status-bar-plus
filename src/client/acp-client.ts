@@ -325,11 +325,14 @@ export function applyTemplate(template: string, vars: Record<string, string>): s
   return template.replace(/\{([a-zA-Z0-9_]+)\}/g, (_m, key: string) => vars[key] ?? '')
 }
 
-export function buildQuotaQueryParams(cfg: Pick<AcpBarConfig, 'geminiWeeklyUsd' | 'thirdPartyWeeklyUsd' | 'habitDays'>): string {
+export function buildQuotaQueryParams(
+  cfg: Pick<AcpBarConfig, 'geminiWeeklyUsd' | 'thirdPartyWeeklyUsd' | 'habitDays' | 'quotaRefreshMinutes'>,
+): string {
   const qs = new URLSearchParams({
     habitDays: String(cfg.habitDays),
     geminiPool: String(cfg.geminiWeeklyUsd),
     thirdPartyPool: String(cfg.thirdPartyWeeklyUsd),
+    quotaRefreshMin: String(cfg.quotaRefreshMinutes),
   })
   return qs.toString()
 }
@@ -338,16 +341,23 @@ export function buildQuotaQueryParams(cfg: Pick<AcpBarConfig, 'geminiWeeklyUsd' 
 // Shared quota store (single poll loop across all mounted bar instances)
 // ---------------------------------------------------------------------------
 
-const POLL_READY_MS = 30_000
+/** Local snapshot poll interval (keeps local transcript `today` fresh while host enforces `quotaRefreshMin` for upstream calls). */
+const POLL_READY_MS = 60_000
 const POLL_LOADING_MS = 3_000
-const POLL_ERROR_MS = 15_000
+const POLL_ERROR_MS = 60_000
 
 let sharedQuota: AcpQuotaPayload | null = null
 let activeQuotaQuery = ''
 let quotaConsumers = 0
 let quotaTimer: number | undefined
 let quotaInFlight: Promise<void> | null = null
+let lastQuotaFetchAt = 0
+let visibilityBound = false
 const quotaListeners = new Set<(data: AcpQuotaPayload | null) => void>()
+
+function isDocumentHidden(): boolean {
+  return typeof document !== 'undefined' && document.visibilityState === 'hidden'
+}
 
 function emitQuota(): void {
   for (const listener of quotaListeners) listener(sharedQuota)
@@ -358,7 +368,7 @@ function scheduleQuota(): void {
     window.clearTimeout(quotaTimer)
     quotaTimer = undefined
   }
-  if (quotaConsumers <= 0) return
+  if (quotaConsumers <= 0 || isDocumentHidden()) return
   let delay = POLL_READY_MS
   if (sharedQuota === null || sharedQuota.status === 'loading' || sharedQuota.refreshing) {
     delay = POLL_LOADING_MS
@@ -371,9 +381,27 @@ function scheduleQuota(): void {
   }, delay)
 }
 
+function onVisibilityChange(): void {
+  if (quotaConsumers <= 0) return
+  if (isDocumentHidden()) {
+    if (quotaTimer !== undefined) {
+      window.clearTimeout(quotaTimer)
+      quotaTimer = undefined
+    }
+    return
+  }
+  if (sharedQuota === null || Date.now() - lastQuotaFetchAt >= POLL_READY_MS) {
+    void fetchQuota(false)
+  } else {
+    scheduleQuota()
+  }
+}
+
 async function fetchQuota(force: boolean): Promise<void> {
   if (quotaConsumers <= 0 || (quotaInFlight !== null && !force)) return
+  if (!force && isDocumentHidden()) return
   if (typeof fetch !== 'function') return
+  lastQuotaFetchAt = Date.now()
   const qs = `${activeQuotaQuery}${force ? '&refresh=1' : ''}`
   const task = fetch(`/status-bar/api/acp-quota?${qs}`, {
     method: 'GET',
@@ -401,7 +429,7 @@ async function fetchQuota(force: boolean): Promise<void> {
 
 export function useAcpQuota(
   enabled: boolean,
-  cfg: Pick<AcpBarConfig, 'geminiWeeklyUsd' | 'thirdPartyWeeklyUsd' | 'habitDays'>,
+  cfg: Pick<AcpBarConfig, 'geminiWeeklyUsd' | 'thirdPartyWeeklyUsd' | 'habitDays' | 'quotaRefreshMinutes'>,
 ): { data: AcpQuotaPayload | null; refresh: () => void } {
   const query = buildQuotaQueryParams(cfg)
   const [data, setData] = useState<AcpQuotaPayload | null>(() => (enabled ? sharedQuota : null))
@@ -415,6 +443,10 @@ export function useAcpQuota(
     activeQuotaQuery = query
     setData(sharedQuota)
     quotaConsumers += 1
+    if (!visibilityBound && typeof document !== 'undefined') {
+      document.addEventListener('visibilitychange', onVisibilityChange)
+      visibilityBound = true
+    }
     const onUpdate = (next: AcpQuotaPayload | null): void => setData(next)
     quotaListeners.add(onUpdate)
     if (queryChanged || sharedQuota === null || sharedQuota.status === 'loading' || sharedQuota.refreshing) {
@@ -425,9 +457,15 @@ export function useAcpQuota(
     return () => {
       quotaListeners.delete(onUpdate)
       quotaConsumers = Math.max(0, quotaConsumers - 1)
-      if (quotaConsumers === 0 && quotaTimer !== undefined) {
-        window.clearTimeout(quotaTimer)
-        quotaTimer = undefined
+      if (quotaConsumers === 0) {
+        if (quotaTimer !== undefined) {
+          window.clearTimeout(quotaTimer)
+          quotaTimer = undefined
+        }
+        if (visibilityBound && typeof document !== 'undefined') {
+          document.removeEventListener('visibilitychange', onVisibilityChange)
+          visibilityBound = false
+        }
       }
     }
   }, [enabled, query])

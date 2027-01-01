@@ -428,7 +428,15 @@ function AcpBarPanel({ now, t }: { now: number; t: SettingsSectionProps['t'] }) 
           step={5}
           onChange={v => updateAcpBar({ fiveHourWarnPct: Math.min(100, v) })}
         />
+        <NumberField
+          label={t('section.acpQuotaRefreshMin')}
+          value={acp.quotaRefreshMinutes}
+          min={0}
+          step={5}
+          onChange={v => updateAcpBar({ quotaRefreshMinutes: Math.min(1440, Math.max(0, Math.round(v))) })}
+        />
       </div>
+      <p className="dsb-set-hint">{t('section.acpQuotaRefreshHint')}</p>
 
       <div className="dsb-set-subhead">{t('section.acpItems')}</div>
       <div className="dsb-set-list">

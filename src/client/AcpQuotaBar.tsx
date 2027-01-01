@@ -394,6 +394,23 @@ export const AcpQuotaBar = memo(function AcpQuotaBar({
     )
   }
 
+  if (quota.status === 'idle' && !hasQuotaData) {
+    return (
+      <div className="dsb-acp-row dsb-acp-status" data-dsb-agy="true">
+        <span>{t('acp.manualIdle')}</span>
+        {onRefresh && (
+          <button
+            type="button"
+            className="dsb-acp-retry"
+            onClick={e => { e.stopPropagation(); onRefresh() }}
+          >
+            {t('acp.refresh')}
+          </button>
+        )}
+      </div>
+    )
+  }
+
   if (quota.status === 'error' && !hasQuotaData) {
     return (
       <div className="dsb-acp-row dsb-acp-status dsb-acp-error" data-dsb-agy="true">
